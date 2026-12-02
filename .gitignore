@@ -1,0 +1,7 @@
+node_modules/
+out/
+outA/
+outB/
+*.log
+__pycache__/
+.DS_Store
