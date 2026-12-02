@@ -88,6 +88,7 @@ const _sl = {
   fillPref: new Int32Array(72),
   emptyPref: new Int32Array(72),
   canFill: new Uint8Array(72),
+  diff: new Int32Array(73),
 };
 
 function solveLine(line, clue, out) {
@@ -101,12 +102,9 @@ function solveLine(line, clue, out) {
     fillPref[i + 1] = fillPref[i] + (line[i] === FILLED ? 1 : 0);
     emptyPref[i + 1] = emptyPref[i] + (line[i] === EMPTY ? 1 : 0);
   }
-  const noFill = (a, b) => fillPref[b] - fillPref[a] === 0;
-  const noEmpty = (a, b) => emptyPref[b] - emptyPref[a] === 0;
-
   const W = L + 1;
   const pre = _sl.pre;
-  for (let i = 0; i <= L; i++) pre[i] = noFill(0, i) ? 1 : 0;
+  for (let i = 0; i <= L; i++) pre[i] = fillPref[i] === 0 ? 1 : 0;
   for (let j = 1; j <= k; j++) {
     const len = clue[j - 1];
     const base = j * W;
@@ -115,9 +113,9 @@ function solveLine(line, clue, out) {
     for (let i = 1; i <= L; i++) {
       let ok = 0;
       if (line[i - 1] !== FILLED && pre[base + i - 1]) ok = 1;
-      if (!ok) {
+      else {
         const s = i - len;
-        if (s >= 0 && noEmpty(s, i)) {
+        if (s >= 0 && emptyPref[i] - emptyPref[s] === 0) {
           if (j === 1) ok = pre[s] ? 1 : 0;
           else if (s >= 1 && line[s - 1] !== FILLED && pre[prev + s - 1]) ok = 1;
         }
@@ -129,7 +127,7 @@ function solveLine(line, clue, out) {
 
   const suf = _sl.suf;
   const S = L + 2;
-  for (let i = 0; i <= L; i++) suf[k * S + i] = noFill(i, L) ? 1 : 0;
+  for (let i = 0; i <= L; i++) suf[k * S + i] = fillPref[L] - fillPref[i] === 0 ? 1 : 0;
   for (let j = k - 1; j >= 0; j--) {
     const len = clue[j];
     const base = j * S;
@@ -138,9 +136,9 @@ function solveLine(line, clue, out) {
     for (let i = L - 1; i >= 0; i--) {
       let ok = 0;
       if (line[i] !== FILLED && suf[base + i + 1]) ok = 1;
-      if (!ok) {
+      else {
         const e = i + len;
-        if (e <= L && noEmpty(i, e)) {
+        if (e <= L && emptyPref[e] - emptyPref[i] === 0) {
           if (j === k - 1) ok = suf[k * S + e] ? 1 : 0;
           else if (e < L && line[e] !== FILLED && suf[next + e + 1]) ok = 1;
         }
@@ -149,22 +147,31 @@ function solveLine(line, clue, out) {
     }
   }
 
+  // Mark coverable cells with a difference array: a valid placement of
+  // block j at [s, e) adds +1 at s and -1 at e, so one prefix scan
+  // recovers canFill for the whole line instead of stamping each cell
+  // of every placement (the old inner loop was the hot spot of the
+  // solver: solveLine is called ~100k times per large instance).
   const canFill = _sl.canFill;
-  canFill.fill(0, 0, L); // scratch is shared: clear before marking
+  const diff = _sl.diff;
+  diff.fill(0, 0, L + 1);
   for (let j = 0; j < k; j++) {
     const len = clue[j];
     const prev = j * W;
     const next = (j + 1) * S;
     for (let s = 0; s + len <= L; s++) {
-      if (!noEmpty(s, s + len)) continue;
+      if (emptyPref[s + len] - emptyPref[s] !== 0) continue;
       const left = j === 0 ? pre[s] === 1 : s >= 1 && line[s - 1] !== FILLED && pre[prev + s - 1] === 1;
       if (!left) continue;
       const e = s + len;
       const right = j === k - 1 ? suf[k * S + e] === 1 : e < L && line[e] !== FILLED && suf[next + e + 1] === 1;
       if (!right) continue;
-      for (let c = s; c < e; c++) canFill[c] = 1;
+      diff[s]++;
+      diff[e]--;
     }
   }
+  let cover = 0;
+  for (let c = 0; c < L; c++) { cover += diff[c]; canFill[c] = cover > 0 ? 1 : 0; }
   for (let c = 0; c < L; c++) {
     if (line[c] === FILLED) { out[c] = FILLED; continue; }
     let canEmpty = 0;
@@ -180,17 +187,46 @@ function solveLine(line, clue, out) {
 
 // ------------------------------------------------------------- propagation
 
-// propagate(puzzle, grid, seedRows, seedCols): line-solve to a fixed
-// point on a worklist. Returns 'solved' | 'stuck' | 'contradiction'.
+// propagate(puzzle, grid, seedRows, seedCols, touched): line-solve to a
+// fixed point on a worklist. Returns 'solved' | 'stuck' | 'contradiction'.
 // Mutates grid in place. When seed rows/columns are given, only those
 // lines start dirty (a trial that changed one cell seeds its row and
-// column); otherwise every line starts dirty.
-function propagate(puzzle, grid, seedRows = null, seedCols = null) {
+// column); otherwise every line starts dirty. When `touched` is given,
+// every cell index the propagation writes is appended to it, so a
+// caller (probing) can find the changed cells without scanning the
+// whole grid. All work buffers are module scratch, reused across calls:
+// propagate is never re-entrant (callers use it strictly sequentially),
+// so hoisting the queues and line buffers out of the call removes one
+// allocation burst per propagate — probing makes tens of thousands of
+// these calls per large instance.
+const _pg = {
+  rowQ: [],
+  colQ: [],
+  rowIn: new Uint8Array(0),
+  colIn: new Uint8Array(0),
+  rowBuf: new Int8Array(0),
+  rowOut: new Int8Array(0),
+  colBuf: new Int8Array(0),
+  colOut: new Int8Array(0),
+};
+function propagate(puzzle, grid, seedRows = null, seedCols = null, touched = null) {
   const { width: W, height: H, rows, cols } = puzzle;
-  const rowQ = [];
-  const colQ = [];
-  const rowIn = new Uint8Array(H);
-  const colIn = new Uint8Array(W);
+  // Size the scratch exactly to this puzzle: solveLine reads
+  // line.length, so the buffers must be W/H long, not the maximum
+  // (stale cells past the row once faked a contradiction). Rebuilt
+  // only when the size changes, i.e. once per instance at most.
+  if (_pg.rowBuf.length !== W) { _pg.rowBuf = new Int8Array(W); _pg.rowOut = new Int8Array(W); }
+  if (_pg.colBuf.length !== H) { _pg.colBuf = new Int8Array(H); _pg.colOut = new Int8Array(H); }
+  if (_pg.rowIn.length !== H) _pg.rowIn = new Uint8Array(H);
+  if (_pg.colIn.length !== W) _pg.colIn = new Uint8Array(W);
+  const rowQ = _pg.rowQ;
+  const colQ = _pg.colQ;
+  const rowIn = _pg.rowIn;
+  const colIn = _pg.colIn;
+  rowQ.length = 0;
+  colQ.length = 0;
+  rowIn.fill(0, 0, H);
+  colIn.fill(0, 0, W);
   if (seedRows === null) {
     for (let y = 0; y < H; y++) { rowQ.push(y); rowIn[y] = 1; }
   } else {
@@ -201,10 +237,10 @@ function propagate(puzzle, grid, seedRows = null, seedCols = null) {
   } else {
     for (const x of seedCols) { colQ.push(x); colIn[x] = 1; }
   }
-  const rowBuf = new Int8Array(W);
-  const rowOut = new Int8Array(W);
-  const colBuf = new Int8Array(H);
-  const colOut = new Int8Array(H);
+  const rowBuf = _pg.rowBuf;
+  const rowOut = _pg.rowOut;
+  const colBuf = _pg.colBuf;
+  const colOut = _pg.colOut;
   let ri = 0;
   let ci = 0;
   while (ri < rowQ.length || ci < colQ.length) {
@@ -221,6 +257,7 @@ function propagate(puzzle, grid, seedRows = null, seedCols = null) {
       for (let x = 0; x < W; x++) {
         if (rowOut[x] !== rowBuf[x]) {
           grid[y * W + x] = rowOut[x];
+          if (touched) touched.push(y * W + x);
           if (!colIn[x]) { colQ.push(x); colIn[x] = 1; }
         }
       }
@@ -238,6 +275,7 @@ function propagate(puzzle, grid, seedRows = null, seedCols = null) {
       for (let y = 0; y < H; y++) {
         if (colOut[y] !== colBuf[y]) {
           grid[y * W + x] = colOut[y];
+          if (touched) touched.push(y * W + x);
           if (!rowIn[y]) { rowQ.push(y); rowIn[y] = 1; }
         }
       }
@@ -260,27 +298,48 @@ function propagate(puzzle, grid, seedRows = null, seedCols = null) {
 // solving alone leaves thousands of cells unknown, probing leaves
 // dozens, and then exact search finishes in milliseconds.
 function probe(puzzle, grid, trialBudget) {
-  const { width: W } = puzzle;
+  const { width: W, height: H } = puzzle;
   let work = 0;
   let status = propagate(puzzle, grid);
   work++;
   if (status !== 'stuck') return { status, work };
   const gF = new Int8Array(grid.length);
   const gE = new Int8Array(grid.length);
+  // Scratch reused across every trial cell: the two trials' touched
+  // sets (cells each trial's propagation decided) and the dirty
+  // row/column markers for the agreement propagate. A trial can only
+  // agree on a cell its own propagation decided, so the agreement scan
+  // walks touchedF instead of the whole grid — on a 65x68 instance
+  // that replaces a ~4,400-cell scan per trial with a handful of
+  // entries (most trials decide nothing at all).
+  const touchedF = [];
+  const touchedE = [];
+  const dirtyRows = [];
+  const dirtyCols = [];
+  const rowSeen = new Uint8Array(H);
+  const colSeen = new Uint8Array(W);
+  const countUnknown = () => {
+    let n = 0;
+    for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) n++;
+    return n;
+  };
   for (let moved = true; moved;) {
     moved = false;
+    const unkBefore = countUnknown();
     for (let cell = 0; cell < grid.length; cell++) {
       if (grid[cell] !== UNKNOWN) continue;
       const y = (cell / W) | 0;
       const x = cell % W;
       gF.set(grid);
       gF[cell] = FILLED;
-      const sF = propagate(puzzle, gF, [y], [x]);
+      touchedF.length = 0;
+      const sF = propagate(puzzle, gF, [y], [x], touchedF);
       work++;
       if (sF === 'solved') { grid.set(gF); return { status: 'solved', work }; }
       gE.set(grid);
       gE[cell] = EMPTY;
-      const sE = propagate(puzzle, gE, [y], [x]);
+      touchedE.length = 0;
+      const sE = propagate(puzzle, gE, [y], [x], touchedE);
       work++;
       if (work > trialBudget) return { status: 'stuck', work };
       if (sE === 'solved' && sF === 'contradiction') { grid.set(gE); return { status: 'solved', work }; }
@@ -289,12 +348,12 @@ function probe(puzzle, grid, trialBudget) {
       if (sF === 'contradiction') { grid.set(gE); changed = true; }
       else if (sE === 'contradiction') { grid.set(gF); changed = true; }
       else {
-        const dirtyRows = [];
-        const dirtyCols = [];
-        const rowSeen = new Uint8Array(puzzle.height);
-        const colSeen = new Uint8Array(puzzle.width);
-        for (let i = 0; i < grid.length; i++) {
-          if (grid[i] === UNKNOWN && gF[i] !== UNKNOWN && gF[i] === gE[i]) {
+        dirtyRows.length = 0;
+        dirtyCols.length = 0;
+        rowSeen.fill(0, 0, H);
+        colSeen.fill(0, 0, W);
+        for (const i of touchedF) {
+          if (grid[i] === UNKNOWN && gE[i] === gF[i]) {
             grid[i] = gF[i];
             changed = true;
             const yy = (i / W) | 0;
@@ -310,6 +369,20 @@ function probe(puzzle, grid, trialBudget) {
         }
       }
       if (changed) moved = true;
+    }
+    // Adaptive stop: on the big random instances a whole pass over
+    // ~4,000 cells decides a handful or nothing (practice i007: 1,
+    // i008: 5 after the first, i009: 0, i010: 26), while a pass that
+    // cracks an instance decides hundreds (practice i005: 103-459
+    // per pass). When a pass decides fewer than 40 cells and over
+    // 1,000 are still unknown, further passes are a waste of the
+    // 60 s wall: stop probing and let the stochastic layer have its
+    // turn. Instances probing can crack have far fewer unknowns by
+    // then, so this never triggers on them.
+    const unkAfter = countUnknown();
+    if (unkAfter > 1000 && unkBefore - unkAfter < 40) {
+      log('  probe stopped early: pass decided', unkBefore - unkAfter, 'unknown', unkAfter);
+      return { status: 'stuck', work };
     }
   }
   return { status: 'stuck', work };
@@ -778,14 +851,24 @@ function anneal(puzzle, base, proposalBudget, costFn = lineDistance) {
 // distribution of the row given the other rows, so the move is always
 // accepted — this is a Gibbs step, and the temperature schedule does
 // the annealing. Returns false when no consistent placement exists.
+// All DP tables are module scratch reused across calls: Gibbs makes
+// thousands of resamples per instance and allocating them per call
+// was a steady GC churn on the hot path.
+const _bz = {
+  wF: new Float64Array(72),
+  wE: new Float64Array(72),
+  prefF: new Float64Array(73),
+  emptyPref: new Int32Array(73),
+  G: new Float64Array(41 * 73),
+};
 function sampleBoltzmannPlacement(line, clue, cf, ce, T, rng, out) {
   const L = line.length;
   const k = clue.length;
-  const wF = new Float64Array(L);
-  const wE = new Float64Array(L);
+  const wF = _bz.wF;
+  const wE = _bz.wE;
   for (let x = 0; x < L; x++) { wF[x] = -cf[x] / T; wE[x] = -ce[x] / T; }
-  const prefF = new Float64Array(L + 1);
-  const emptyPref = new Int32Array(L + 1);
+  const prefF = _bz.prefF;
+  const emptyPref = _bz.emptyPref;
   for (let x = 0; x < L; x++) {
     prefF[x + 1] = prefF[x] + wF[x];
     emptyPref[x + 1] = emptyPref[x] + (line[x] === EMPTY ? 1 : 0);
@@ -799,7 +882,8 @@ function sampleBoltzmannPlacement(line, clue, cf, ce, T, rng, out) {
     return m + Math.log(Math.exp(a - m) + Math.exp(b - m));
   };
   const Wd = L + 1;
-  const G = new Float64Array((k + 1) * Wd).fill(NEG);
+  const G = _bz.G;
+  G.fill(NEG, 0, (k + 1) * Wd);
   G[0] = 0;
   for (let i = 1; i <= L; i++) {
     G[i] = line[i - 1] !== FILLED ? G[i - 1] + wE[i - 1] : NEG;
@@ -991,9 +1075,16 @@ for (const id of readdirSync(I).sort()) {
     // the exact layers already settle the puzzles they can settle,
     // and the stochastic layer is a bounded lottery ticket on the
     // rest — the whole set must stay far inside the 60 s wall.
+    // Gibbs only runs when the instance is plausibly close: on the
+    // practice set it never dented the big random instances (best
+    // energy ~200 after 5,000 resamples, still 0 points), so running
+    // it there only burns the wall. Below ~1,000 unknowns it keeps
+    // its lottery-ticket value for instances DFS could not finish.
     const base = dfs.bestGrid ?? new Int8Array(cells);
+    let unkBase = 0;
+    for (let i = 0; i < cells; i++) if (base[i] === UNKNOWN) unkBase++;
     const gibbsBudget = Number(process.env.MAKEFUN_GIBBS_BUDGET ?? 600 + cells);
-    const gb = process.env.MAKEFUN_SKIP_GIBBS === '1'
+    const gb = process.env.MAKEFUN_SKIP_GIBBS === '1' || unkBase > 1000
       ? { solved: null, bestGrid: base, bestEnergy: Infinity, resamples: 0, sweeps: 0 }
       : gibbs(puzzle, base, gibbsBudget, (line, clue) => proxyLineCost(line, clue));
     log(id, 'gibbs bestEnergy', gb.bestEnergy, 'resamples', gb.resamples, 'sweeps', gb.sweeps, 'solved', !!gb.solved);
